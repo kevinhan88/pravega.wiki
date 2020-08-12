@@ -1,230 +1,237 @@
 # Pravega Healthcheck
 
 ## Summary
-This PDP(Pravega Design Proposal) proposes a design of Pravega Health Check. It covers the requirements of the feature, 
-the main considerations and concerns behind the design, the architecture of the sub-system, the typical usages on various levels, 
-and the implementation of some HealthAspects.
+This PDP(Pravega Design Proposal) proposes a design of Pravega Health Check. It covers the requirements of the features, 
+the main considerations and concerns behind the design, the architecture of the sub-system, the Java API of the HealthCheck 
+fromework, the REST API of the HealthCheck, the typical integration and usages on various levels, and the implementations
+of some HealthAspects.
 
 ### Main Considerations & Functional Requirements
 <ol>
-<li>Support Health(Readiness) Check</li>
-<li>Support Liveness Check</li>
-<li>(Optional) Support Wellness Check</li>
-<li>Easily consumable by both machine and human</li>
-<li>Extensible and maintainable</li>
-<li>Standard based approach instead of ad-hoc implementation</li>
-<li>Accessible from all the levels, such as aspects, process (localhost), pod, service (cluster), database and Metrics backend</li>
-<li>Lightweight with minimum overhead; in PULL mode</li>
+<li>Supports Health(Readiness) Check</li>
+<li>Supports Aliveness Check</li>
+<li>Returned HealthInfo should contain both specific status for machine and details for human reading</li>
+<li>The design should reflect the layered notion of Pravega Health - from individual component (e.g. segment container), to aspect (e.g. a group of segment containers),
+ to individual service instance (e.g. one running Segmentstore pod), and finally to service (e.g. all the Segmentstore instances as Segmentstore service)</li>
+<li>REST API client interface</li>
+<li>PULL mode - Healthcheck will only be invoked upon request from client</li>
 </ol>
 
-### Healthcheck Usage Examples
-| Access Level           | Query Example                                                                                            | Response Example                                                    | Use Cases                                                       |
-|------------------------|----------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------|-----------------------------------------------------------------|
-| Local                  | curl http://localhost:10080/health                                                                       | {"health": 0}<br>{"health": -1}                                     | Fundamental Healthcheck <br>for SegmentStore                    |
-| Local                  | curl http://localhost:10080/live                                                                         | {"liveness": 0}                                                     | Fundamental Liveness Check<br>for SegmentStore                  |
-| Local                  | curl http://localhost:10090/healthDetails                                                                | {"health": -1,<br> "details": "No Active SegmentContainer"}         | Fundamental Healthcheck<br>for Controller                       |
-| K8S pod                | curl -v http://10.100.200.125:10080/health; curl -v http://10.100.200.125:10090/health                   |                                                                     | Troubleshooting inside K8S                                      |
-| Operator               | {LivenessProbe: exec: Command: <br> curl -v /live<br> ReadinessProbe: Exec: Command:<br> curl -v /health |                                                                     | Operator exposes Pravega liveness<br>and readiness check to K8S |
-| Service (CLI)          | health -[Segmentstore|Controller|All]                                                                    | {"health": 0,<br> "details": "5 stores healthy, 1 store unhealthy"} | Service level healthcheck<br>aggregation                        |
-| Database<br>(Influxdb) | SELECT healthevents <br>from SegmentstoreHealthEvents ...                                                |                                                                     | History and distribution of health<br>information available now |
-| Metrics<br>(Grafana)   | Metrics backend User Interface                                                                           |                                                                     | Integration with BK/ZK metrics possible now                     |
+### Architecture Diagram
+![Architecture Diagram](https://user-images.githubusercontent.com/24516773/89965838-a08f1b80-dc02-11ea-812e-1d6279febe5b.png)
 
-## API & Architecture
+## API of the HealthCheck Framework
 ### Kep Concepts
 <ol>
-<li>HealthAspect - An aspect of the system health. E.g. Cache is an aspect of SegmentStore service health. Note there might be multiple instances from the aspect. 
-HeathAspect is supposed to provide the function to do healthcheck and aspect level aggregation</li>
-<li>HealthInfo - Object to storage the final healthcheck result, such as status code and details</li>
-<li>HealthAspectProvider - A system component could be a HealthAspectProvider if it registers HealthAspect upon its initialization and closes the aspect when the compoment closes</li>
-<li>HealthAspectRegistry - A container to hold all references to all the active HealthAspects. Note the references are weak references to prevent memory leaking</li>
+<li>HealthInfo - Object to storage the final healthcheck result, which contains status code and optional details</li>
+<li>HealthInfoProvider - A system component provides HealthInfo upon request</li>
+<li>HealthAspect - Object to hold Aspect name, healthInfoProvider id and the function to supply healthInfo.
+One or more HealthInfoProviders with same aspect name form an Health Aspect. This level is essential to judge aspect level health, on top of individual HealthInfoProvider's health. 
+E.g. all SegmentContainers form a health aspect, and if majority containers are health, segment container aspect is considered healthy</li>
+<li>HealthAspectAggregator - Utility class to handle aspect level aggregation of HealthInfo. E.g. if there are 3 health segment containers and 2 unhealthy containers, 
+then SegmentContainer, as an aspect, is considered "healthy" assuming majority rule is used to determine the health of the entire aspect</li>
+<li>HealthRegistry - A container to hold references to all the HealthInfoProviders. Upon healthcheck request, the registry queries all the providers to retrieve HealthInfo back;
+in addition, it aggregate healthinfo per aspect before return the ultimate healthInfo for the entire service instance</li>
 </ol>
 
 ### Basic Flow
 <ol>
-<li>Each system component with health concern implements <strong>HealthAspectProvider</strong> interface, which registers its own HealthAspect 
-upon component initialization, and closes the aspect when the component closes</li>
-<li><strong>HealthAspect</strong> holds the functions to run healthcheck and aspect level aggregation</li>
-<li><strong>HealthRegistry</strong> holds weak references to all the active HealthAspects to avoid memory leaking</li>
-<li>When healthcheck is requested, HealthRegistry iterates all the active HealthAspects to get <strong>HealthInfo</strong>. 
-In addition, it also does the aspect level aggregation to determine the health for the entire aspect</li>
-<li><strong>Aspect level aggregation</strong> function is provided by HealthAspect. E.g. for SegmentContainerHealthAspect, if more than
-half of Segment Containers are not healthy, then the SegmentContainer is considered unhealthy on the aspect level</li>
-<li>The existing REST endpoint inside Controller is used to expose HealthCheck result</li>
-<li>New REST endpoint will be created for SSS</li>
-<li>Pravega Operator will expose those healthcheck endpoints to Kubernetes</li>
-<li><strong>Pravega Command Line</strong> tool will do service level healthcheck. CLI will query all the service pods and do the <strong>service level aggregation</strong></li>
-<li>Each call of HealthCheck is also a <strong>metrics</strong> event, so user could view Pravega Healthcheck history and distribution at the backend, such as <strong>Grafana</strong></li>
+<li>Each system component with health concern implements <strong>HealthInfoProvider</strong> interface, in order to provide its healthInfo upon request.
+HealthInfoProvider must register itself into HealthRegistry, and unregistry upon its close</li>
+<li>Each <strong>HealthInfoProvider</strong> creates its own HealthAspect object</li>
+<li><strong>HealthAspect</strong> holds the function to retrieve the healthinfo of its owning HealthInfoProvider</li>
+<li>Upon healthcheck request, HealthRegistry triggers all the HealthInfProviders by Aspects to retreve <strong>HealthInfo</strong>; 
+In addition, it also aggregate healthInfo per aspect; finally the healthinfo of the entire service instance is returned based on the health of all the aspects</li>
+<li>REST interface is provided to client, with response in JSON format</li>
+<li>Each HealthCheck is also a <strong>metrics</strong> event, so user could view Healthcheck history and health distribution at metrics backend, such as Grafana</li>
 </ol>
 
-### Architecture Diagram
-![Architecture Diagram](https://user-images.githubusercontent.com/24516773/89473521-e6963c00-d737-11ea-872e-f1fdcf077b7d.png)
 
-### HealthCheck API
+### HealthCheck Java API
 ```java
-import lombok.Data;
 
-@Data
 public class HealthInfo {
     enum Status {
+        /** The status of the concerned component is considered healthy */
         HEALTH,
-        UNHEALTH
+        /** The status of the concerned component is considered unhealthy */
+        UNHEALTH,
+        /** The status of the concerned component is unknown, due to exception, or the healthcheck is not completed timely*/
+        UNKNOWN
+    }
+
+    /*
+     * The status of the HealthInfo
+     */
+    private final Status status;
+
+    /*
+     * The details of the HealthInfo
+     */
+    private final String details;
+
+    public HealthInfo(HealthInfo.Status status, String details) {
+        this.status = status;
+        this.details = details;
+    }
+}
+
+public class HealthAspect {
+    enum Name {
+        SEGMENT_CONTAINER,
+        SYSTEM,
+        CACHE,
+        LONG_TERM_STORAGE
+    }
+
+    private final Name name;
+    private final String healthInfoProviderId;
+    private final Supplier<HealthInfo> healthInfoSupplier;
+
+    public HealthAspect(HealthAspect.Name name, String healthInfoProviderId, Supplier<HealthInfo> healthInfoSupplier) {
+        this.name = name;
+        this.healthInfoProviderId = healthInfoProviderId;
+        this.healthInfoSupplier = healthInfoSupplier;
     }
 
     /**
-     * The status of the HealthInfo
+     * Return the name of the health aspect
+     * @return aspect name
      */
-    final Status status;
+    public Name getName() {
+        return this.name;
+    }
 
     /**
-     * The details of the HealthInfo
+     * Return the unique ID of this HealthInfoProvider
+     * @return the healthInfoProvider ID
      */
-    final String details;
-}
-
-public interface HealthAspect {
+    public String getHealthInfoProviderId() {
+        return this.healthInfoProviderId;
+    }
 
     /**
-     * Return the unique ID of the aspect instance
-     * @return the aspect instance id
-     */
-    String getAspectInstanceId();
-
-    /**
-     * Each Health Aspect should provider an Supplier for HealthInfo
+     * Each Health Aspect should provide an Supplier for HealthInfo
      *
-     * @return HealthInfo of the health aspect
+     * @return HealthInfo supplier
      */
-    Supplier<HealthInfo> getHealthInfoSupplier();
+    public Supplier<HealthInfo> getHealthInfoSupplier() {
+        return this.healthInfoSupplier;
+    }
+}
+
+public interface HealthInfoProvider {
 
     /**
-     * There might be multiple instances from the same HealthAspect. Aspect Level Aggregator
-     * should be provided as well to make a conclusion on Aspect Level.
+     * HealthInfoProvider provides healthInfo of the provider upon healthcheck request
      *
-     * @return Function to make aspect level conclusion based on all the available HealthInfo of the aspect
+     * @return HealthInfo of the provider
      */
-    Function<Iterable<HealthInfo>, HealthInfo.Status> getHealthAspectAggregator();
+    HealthInfo getHealthInfo();
 }
 
-public interface HealthAspectProvider {
+public interface HealthRegistry {
 
     /**
-     * Register the HealthAspect upon its initialization
+     * Register an HealthInfoProvider
+     * @param provider
      */
-    void registerHealthAspect();
+    void registryHealthInfoProvider(HealthInfoProvider provider);
 
     /**
-     * Close the HealthAspect upon its shutdown
+     * Unregister the HealthInfoProvider from the registry
+     * @param provider
      */
-    void closeHealthAspect();
+    void unregisterHealthInfoProvider(HealthInfoProvider provider);
 }
 
-public interface HealthAspectProvider {
+public class HealthAspectAggregator {
 
-    /**
-     * Register the HealthAspect upon its initialization
-     */
-    void registerHealthAspect();
-
-    /**
-     * Close the HealthAspect upon its shutdown
-     */
-    void closeHealthAspect();
-}
-
-public class AggregatorUtil {
     /**
      * Given a group of HealthInfo determine the overall health situation using majority rule.
-     * 
-     * @param healthInfos 
-     * @return the overall health status
+     *
+     * @param healthInfos
+     * @return the overall healthinfo
      */
-    public static HealthInfo.Status majority(Iterable<HealthInfo> healthInfos) {
+    public static HealthInfo majorityRule(Iterable<HealthInfo> healthInfos) {
         int healthCount = 0;
         int unhealthCount = 0;
+        StringBuilder builder = new StringBuilder();
+
         for (HealthInfo info: healthInfos) {
             if (info.getStatus() == HealthInfo.Status.HEALTH) {
                 healthCount++;
             } else {
                 unhealthCount++;
             }
+            builder.append(info.getDetails());
         }
-        return unhealthCount > healthCount ? HealthInfo.Status.UNHEALTH : HealthInfo.Status.HEALTH;
-    }   
+
+        return new HealthInfo(unhealthCount > healthCount ? HealthInfo.Status.UNHEALTH : HealthInfo.Status.HEALTH, builder.toString());
+    }
+
+    public static HealthInfo aggregate(HealthAspect.Name name, Iterable<HealthInfo> healthInfos) {
+        if (name == HealthAspect.Name.SEGMENT_CONTAINER) {
+            return majorityRule(healthInfos);
+        } else {
+            return new HealthInfo(HealthInfo.Status.HEALTH, "undefined yet");
+        }
+    }
 }
 ```
 
-## Health Aspects and Corresponding Providers
+### REST API
+| request            | Response                                                                                  |
+|--------------------|-------------------------------------------------------------------------------------------|
+| /health            | {"health": 0}<br>{"health": -1}                                                           |
+| /alive             | {"alive": 0}<br>{"alive": -1}                                                             |
+| /healthDetails     | {"health status": -1,<br>"SegmentContainerAspect": "5 healthy, 1 unhealthy",<br>"SystemAspect": "memory 12G/16G",<br>"Long Term Storage Aspect": "ECS, storage full",<br>"Cache Aspect": "throttling at 10s"<br>"Operation Log":"Unknown"} |
 
-### SegmentStore Container Aspect
+## Health Aspect Implementations
+
+### SegmentContainer Health Aspect
 ```java
 
-public class SegmentContainerHealthAspect implements HealthAspect {
-
-    private String aspectInstanceId;
-    private StreamSegmentContainer container;
-    private static Function<Iterable<HealthInfo>, HealthInfo.Status> aspectLevelAggregator = healthInfos -> AggregatorUtil.majority(healthInfos);
-    private final Supplier<HealthInfo> healthInfoSupplier;
-
-    public SegmentContainerHealthAspect(String aspectInstanceId, StreamSegmentContainer container, Supplier<HealthInfo> healthInfoSupplier) {
-        this.aspectInstanceId = aspectInstanceId;
-        this.healthInfoSupplier = healthInfoSupplier;
-    }
-
-    @Override
-    public String getAspectInstanceId() {
-        return this.aspectInstanceId;
-    }
-
-    @Override
-    public Supplier<HealthInfo> getHealthInfoSupplier() {
-        return this.healthInfoSupplier;
-    }
-
-    @Override
-    public Function<Iterable<HealthInfo>, HealthInfo.Status> getHealthAspectAggregator() {
-        return aspectLevelAggregator;
-    }
-
-    Supplier<HealthInfo> createHealthInfoSupplier() {
-        HealthInfo.Status status = container.isClosed() ? HealthInfo.Status.UNHEALTHY : HealthInfo.Status.HEALTHY;
-        String details = container.getActiveSegments().toString();
-        return new HealthInfo(status, details);
-    }
-}
-
-public class StreamSegmentContainer implements HealthAspectProvider, AutoCloseable {
+public class SegmentContainer implements HealthInfoProvider, AutoCloseable {
 
     final HealthRegistry healthRegistry;
     final HealthAspect healthAspect;
 
-    public StreamSegmentContainer(int containerId, HealthRegistry healthRegistry) {
+    public SegmentContainer(String id, HealthRegistry healthRegistry) {
         this.healthRegistry = healthRegistry;
-        this.healthAspect = new SegmentContainerHealthAspect(new String(id), () -> new HealthInfo(HealthInfo.Status.HEALTH, "OK"));
-        registerHealthAspect();
+        this.healthAspect = new HealthAspect(HealthAspect.Name.SEGMENT_CONTAINER, id, () -> new HealthInfo(HealthInfo.Status.HEALTH, "OK"));
+        this.healthRegistry.registryHealthInfoProvider(this);
     }
 
     @Override
-    public void registerHealthAspect() {
-        healthRegistry.registryHealthAspect(this.healthAspect);
-    }
-
-    @Override
-    public void closeHealthAspect() {
-        healthRegistry.closeHealthAspect(this.healthAspect);
+    public HealthInfo getHealthInfo() {
+        return healthAspect.getHealthInfoSupplier().get();
     }
 
     @Override
     public void close() {
-        closeHealthAspect();
+        healthRegistry.unregisterHealthInfoProvider(this);
     }
 }
 ```
+### System Health Aspect
 
-### System
+### Cache Health Aspect
 
-### Cache
+### Long Term Storage Health Aspect
 
-### Long Term Storage
+## Healthcheck Usages or Integrations
+ Access Level           | Query Example                                                                                            | Response Example                                                    | Use Cases                                                       |
+|------------------------|----------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------|-----------------------------------------------------------------|
+| Local                  | curl http://localhost:10080/health                                                                       | {"health": 0}<br>{"health": -1}                                     | Fundamental Healthcheck <br>for SegmentStore                    |
+| Local                  | curl http://localhost:10080/live                                                                         | {"liveness": 0}                                                     | Fundamental Liveness Check<br>for SegmentStore                  |
+| Local                  | curl http://localhost:10090/healthDetails                                                                | {"health": -1,<br> "details": "No Active SegmentContainer"}         | Fundamental Healthcheck<br>for Controller                       |
+| K8S pod                | curl -v http://10.100.200.125:10080/health; curl -v http://10.100.200.125:10090/health                   |                                                                     | Troubleshooting inside K8S                                      |
+| Operator               | {LivenessProbe: exec: Command: <br> curl -v /live<br> ReadinessProbe: Exec: Command:<br> curl -v /health |                                                                     | Operator exposes Pravega liveness<br>and readiness check to K8S |
+| Service (CLI)          | health -[Segmentstore&#124;Controller&#124;All]                                                          | {"health": 0,<br> "details": "5 stores healthy, 1 store unhealthy"} | Service level healthcheck<br>aggregation                        |
+| Database<br>(Influxdb) | SELECT health-check-events <br>from PravegaMetricsStore ...                                              |                                                                     | History and distribution of health<br>information available now |
+| Metrics<br>(Grafana)   | Metrics backend User Interface                                                                           |                                                                     | Integration with BK/ZK metrics possible now                     |
 
 ## Discarded approaches
 https://github.com/pravega/pravega/pull/1902
+
