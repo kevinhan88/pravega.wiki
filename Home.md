@@ -71,46 +71,87 @@ Given the above measurement and consideration, the HealthCheck process should be
 
 @Data
 public class HealthInfo {
-    enum Status {
-        /** The status of the concerned component is considered healthy */
+    public enum Status {
+        /* The result of the health-check is considered healthy */
         HEALTH,
-        /** The status of the concerned component is considered unhealthy */
+        /* The result of the health-check is considered unhealthy */
         UNHEALTH,
-        /** The status of the concerned component is unknown, due to exception, or the healthcheck is not completed timely*/
+        /* The result of the health-check is unknown, due to time-out, interruption or other exception happened */
         UNKNOWN
     }
 
     /*
-     * The status of the HealthInfo
+     * The status of the health-check
      */
     private final Status status;
 
     /*
-     * The details of the HealthInfo
+     * The details of the health-check
      */
     private final String details;
 }
 
+/**
+ * HealthAspect is Pravega's notion of health-check on top of individual HealthUnit.
+ *
+ * For a highly distributed system such as Pravega, the failure of one or more components is completely expected or
+ * sometimes even designed, so in addition to the health-check of individual HealthUnit,
+ * we have to aggregate all the health-check results from the aspect to determine the healthiness of the aspect.
+ *
+ * For example, during a scaling-up period, we may see some Segment Containers being shut down while some other
+ * being created. We have to collect the HealthInfo from all the Segment Containers (HealthUnit) in order to determine
+ * the healthiness of the overall Segment Container aspect.
+ */
 public enum HealthAspect {
 
-    SEGMENT_CONTAINER ("Segment Container", healthInfos -> {return AggregationRules.majorityRule(healthInfos);}),
-    SYSTEM ("System", healthInfos -> {return AggregationRules.noAggregation(healthInfos);}),
-    CACHE ("Cache Manager", healthInfos -> { ... }),
-    LONG_TERM_STORAGE ("Long Term Storage", healthInfos -> { ... });
+    SYSTEM("System", healthInfos -> {
+        return HealthInfoAggregationRules.singleOrNone(healthInfos);
+    }),
+    CONTROLLER("Controller", healthInfos -> {
+        return HealthInfoAggregationRules.majority(healthInfos);
+    }),
+    SEGMENT_CONTAINER("Segment Container", healthInfos -> {
+        return HealthInfoAggregationRules.majority(healthInfos);
+    }),
+    CACHE("Cache Manager", healthInfos -> {
+        return HealthInfoAggregationRules.oneVeto(healthInfos);
+    }),
+    LONG_TERM_STORAGE("Long Term Storage", healthInfos -> {
+        return HealthInfoAggregationRules.singleOrNone(healthInfos);
+    }),
+    METRICS("Metrics", healthInfos -> {
+        return HealthInfoAggregationRules.singleOrNone(healthInfos);
+    });
 
     private final String name;
-    private final Function<Iterable<HealthInfo>, HealthInfo> aspectAggregationRule;
+    private final Function<Collection<HealthInfo>, Optional<HealthInfo>> aspectAggregationRule;
 
-    HealthAspect(String name, Function<Iterable<HealthInfo>, HealthInfo> aggregationRule) {
+    /**
+     *
+     * @param name - the name of the aspect
+     * @param aspectAggregationRule - the rule to determine aspect level healthiness
+     */
+    HealthAspect(String name, Function<Collection<HealthInfo>, Optional<HealthInfo>> aspectAggregationRule) {
+        Preconditions.checkArgument(aspectAggregationRule != null, "Aspect Aggregation Rule cannot be null");
         this.name = name;
-        this.aspectAggregationRule = aggregationRule;
+        this.aspectAggregationRule = aspectAggregationRule;
     }
 
+    /**
+     * Get the HealthAspect name.
+     *
+     * @return the HealthAspect name
+     */
     public String getName() {
-        return name;
+        return this.name;
     }
 
-    public Function<Iterable<HealthInfo>, HealthInfo> getAspectAggregationRule() {
+    /**
+     * Get the rule for the aggregation of all the HealthInfo from the HealthAspect.
+     *
+     * @return the Function to aggregate all HealthInfo from the HealthAspect
+     */
+    public Function<Collection<HealthInfo>, Optional<HealthInfo>> getAspectAggregationRule() {
         return this.aspectAggregationRule;
     }
 }
@@ -118,24 +159,40 @@ public enum HealthAspect {
 @Data
 public class HealthUnit {
 
+    /**
+     * Id to uniquely identify the HealthUnit from the aspect it belongs to.
+     * Usually this id can be derived from an existing id, such as the id of the hosting component.
+     */
     final String healthUnitId;
 
+    /**
+     * The HealthAspect this HealthUnit is coming from.
+     */
     final HealthAspect healthAspect;
 
+    /**
+     * Supplier to supply HealthInfo of the hosting component upon health-check request.
+     */
     final Supplier<HealthInfo> healthInfoSupplier;
 }
 
-
+/**
+ * The interface of the container holds HealthUnit references, which must provide the ability to
+ * register and unregister HealthUnit.
+ */
 public interface HealthRegistry {
-    /**
-     * Register an HealthUnit
-     * @param unit
-     */
-    void registryHealthUnit(HealthUnit unit);
 
     /**
-     * Unregister an HealthUnit
-     * @param unit
+     * Register an HealthUnit.
+     *
+     * @param unit HealthUnit object
+     */
+    void registerHealthUnit(HealthUnit unit);
+
+    /**
+     * Unregister an HealthUnit.
+     *
+     * @param unit HealthUnit object
      */
     void unregisterHealthUnit(HealthUnit unit);
 }
@@ -151,17 +208,17 @@ public interface HealthRegistry {
 
 ## Implementations of HealthUnits and HealthAspects
 
-### Demo System Component with Multiple HealthUnits
+### Reference Implementation of HealthUnit
 ```java
 
-public class DemoSystemComponent implements AutoCloseable {
+public class SampleSystemComponent implements AutoCloseable {
 
     final String componentId;
     final HealthRegistry healthRegistry;
     final HealthUnit systemHealthUnit;
     final HealthUnit segmentContainerHealthUnit;
 
-    public DemoSystemComponent(String id, HealthRegistry healthRegistry) {
+    public SampleSystemComponent(String id, HealthRegistry healthRegistry) {
 
         this.componentId = id;
         this.healthRegistry = healthRegistry;
@@ -187,14 +244,14 @@ public class DemoSystemComponent implements AutoCloseable {
 ### Long Term Storage HealthAspect
 
 ## Healthcheck Usages or Integrations
- Access Level            | Query Example                                                                                            | Response Example                                                    | Use Cases                                                       |
+| Access Level           | Query Example                                                                                            | Response Example                                                    | Use Cases                                                       |
 |------------------------|----------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------|-----------------------------------------------------------------|
-| Local                  | curl http://localhost:10080/healthy                                                                      | {"healthy": 0}<br>{"healthy": -1}                                   | Fundamental Healthcheck <br>for SegmentStore                    |
+| Local                  | curl http://localhost:10080/health                                                                       | {"health": 0}<br>{"health": -1}                                     | Fundamental Healthcheck <br>for SegmentStore                    |
 | Local                  | curl http://localhost:10080/ready                                                                        | {"ready": 0}                                                        | Fundamental Readiness Check<br>for SegmentStore                 |
 | Local                  | curl http://localhost:10090/healthDetails                                                                | {"health": -1,<br> "details": "No Active SegmentContainer"}         | Fundamental Healthcheck<br>for Controller                       |
-| K8S pod                | curl -v http://10.100.200.125:10080/healthy; curl -v http://10.100.200.125:10090/ready                   |                                                                     | Troubleshooting inside K8S                                      |
-| Operator               | {LivenessProbe: exec: Command: <br>curl -v /healthy<br> ReadinessProbe: Exec: Command:<br> curl -v /ready|                                                                     | Operator exposes Pravega Liveness<br>and Readiness check to K8S |
-| Service (CLI)          | health -[Segmentstore&#124;Controller&#124;All]                                                          | {"healthy": 0,<br> "details": "5 stores healthy, 1 store unhealthy"}| Service level healthcheck<br>aggregation                        |
+| K8S pod                | curl -v http://10.100.200.125:10080/health; curl -v http://10.100.200.125:10090/ready                    |                                                                     | Troubleshooting inside K8S                                      |
+| Operator               | {LivenessProbe: exec: Command: <br>curl -v /health<br> ReadinessProbe: Exec: Command:<br> curl -v /ready |                                                                     | Operator exposes Pravega Liveness<br>and Readiness check to K8S |
+| Service (CLI)          | health -[Segmentstore&#124;Controller&#124;All]                                                          | {"health": 0,<br> "details": "5 stores healthy, 1 store unhealthy"} | Service level healthcheck<br>aggregation                        |
 | Database<br>(Influxdb) | SELECT health-check-events <br>from PravegaMetricsStore ...                                              |                                                                     | History and distribution of health<br>information available now |
 | Metrics<br>(Grafana)   | Metrics backend User Interface                                                                           |                                                                     | Integration with BK/ZK metrics possible now                     |
 
